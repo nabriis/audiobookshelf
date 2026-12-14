@@ -176,6 +176,8 @@ class LibraryScanner {
       if (!libraryItemData) {
         // Fallback to finding matching library item with matching inode value
         libraryItemData = libraryItemDataFound.find((lid) => ItemToItemInoMatch(lid, existingLibraryItem) || ItemToFileInoMatch(lid, existingLibraryItem) || ItemToFileInoMatch(existingLibraryItem, lid))
+        // Fallback to a folder holding all of the item's media files (the folder inode can change while the file inodes do not)
+        libraryItemData ||= libraryItemDataFound.find((lid) => !existingLibraryItems.some((li) => li.path === lid.path) && MediaFilesInoMatch(lid.libraryFiles, existingLibraryItem))
         if (libraryItemData) {
           libraryScan.addLog(LogLevel.INFO, `Library item with path "${existingLibraryItem.path}" was not found, but library item inode "${existingLibraryItem.ino}" was found at path "${libraryItemData.path}"`)
         }
@@ -576,7 +578,7 @@ class LibraryScanner {
       let updatedLibraryItemDetails = {}
       if (!existingLibraryItem) {
         const isSingleMedia = isSingleMediaFile(fileUpdateGroup, itemDir)
-        existingLibraryItem = (await findLibraryItemByItemToItemInoMatch(library.id, fullPath)) || (await findLibraryItemByItemToFileInoMatch(library.id, fullPath, isSingleMedia)) || (await findLibraryItemByFileToItemInoMatch(library.id, fullPath, isSingleMedia, fileUpdateGroup[itemDir]))
+        existingLibraryItem = (await findLibraryItemByItemToItemInoMatch(library.id, fullPath)) || (await findLibraryItemByItemToFileInoMatch(library.id, fullPath, isSingleMedia)) || (await findLibraryItemByFileToItemInoMatch(library.id, fullPath, isSingleMedia, fileUpdateGroup[itemDir])) || (await findLibraryItemByMediaFilesInoMatch(library.id, fullPath, isSingleMedia, fileUpdateGroup[itemDir]))
         if (existingLibraryItem) {
           // Update library item paths for scan
           existingLibraryItem.path = fullPath
@@ -673,6 +675,17 @@ function ItemToItemInoMatch(libraryItem1, libraryItem2) {
   return libraryItem1.ino === libraryItem2.ino
 }
 
+/**
+ * Every media file of the existing item is among the scanned files, same inode and size
+ *
+ * @param {{ino:string, metadata:{size:number}}[]} scannedFiles
+ * @param {import('../models/LibraryItem')} libraryItem
+ */
+function MediaFilesInoMatch(scannedFiles, libraryItem) {
+  const mediaFiles = libraryItem.libraryFiles.filter((lf) => lf.fileType === 'audio' || lf.fileType === 'ebook')
+  return mediaFiles.length > 0 && mediaFiles.every((lf) => scannedFiles.some((f) => f.ino === lf.ino && Number(f.metadata.size) === Number(lf.metadata.size)))
+}
+
 function hasAudioFiles(fileUpdateGroup, itemDir) {
   return isSingleMediaFile(fileUpdateGroup, itemDir) ? scanUtils.checkFilepathIsAudioFile(fileUpdateGroup[itemDir]) : fileUpdateGroup[itemDir].some(scanUtils.checkFilepathIsAudioFile)
 }
@@ -711,6 +724,37 @@ async function findLibraryItemByItemToFileInoMatch(libraryId, fullPath, isSingle
     }
   )
   if (existingLibraryItem) Logger.debug(`[LibraryScanner] Found library item with a library file matching inode "${ino}" at path "${existingLibraryItem.path}"`)
+  return existingLibraryItem
+}
+
+async function findLibraryItemByMediaFilesInoMatch(libraryId, fullPath, isSingleMedia, itemFiles) {
+  if (isSingleMedia) return null
+  // check if the item's media files were moved into this folder (folder inode changed, file inodes did not)
+  const scannedFiles = []
+  for (const itemFile of itemFiles) {
+    const stat = await fs.stat(Path.posix.join(fullPath, itemFile), { bigint: true }).catch(() => null)
+    if (stat) scannedFiles.push({ ino: String(stat.ino), metadata: { size: Number(stat.size) } })
+  }
+  if (!scannedFiles.length) return null
+  const existingLibraryItem = await Database.libraryItemModel.findOneExpanded(
+    [
+      {
+        libraryId: libraryId
+      },
+      sequelize.where(sequelize.literal('(SELECT count(*) FROM json_each(libraryFiles) WHERE json_valid(json_each.value) AND json_each.value->>"$.ino" IN (:inodes))'), {
+        [sequelize.Op.gt]: 0
+      })
+    ],
+    {
+      inodes: scannedFiles.map((f) => f.ino)
+    }
+  )
+  if (!existingLibraryItem || !MediaFilesInoMatch(scannedFiles, existingLibraryItem)) return null
+  // the old folder must no longer hold the media files
+  for (const lf of existingLibraryItem.libraryFiles) {
+    if ((lf.fileType === 'audio' || lf.fileType === 'ebook') && (await fs.pathExists(lf.metadata.path))) return null
+  }
+  Logger.debug(`[LibraryScanner] Found library item with all media files moved to "${fullPath}" from "${existingLibraryItem.path}"`)
   return existingLibraryItem
 }
 
