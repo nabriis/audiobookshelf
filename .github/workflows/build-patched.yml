@@ -1,0 +1,121 @@
+# Our own Audiobookshelf build (proposal 061, ADR 0056). Not yet run.
+# Lives on the branch `build` of Nicolai's GitHub fork of advplyr/audiobookshelf,
+# as .github/workflows/build-patched.yml, and `build` is the fork's default
+# branch. `build` holds only this file and a README, so the workflows copied
+# from upstream (on the fork's master) never run.
+#
+# Once a day: if Audiobookshelf has a new release, put our one fix commit on top
+# of it, run upstream's unit tests, and publish the image
+# ghcr.io/<owner>/audiobookshelf:<release>-relink and :latest.
+# If the fix no longer applies or a test fails, nothing is published: the NAS
+# keeps the last good build, and GitHub emails the failure.
+# Each run writes the digest it pushed to its run summary (the leak signal in
+# proposal 061 compares published digests against these).
+#
+# The fix lives on the fork's branch `relink-fix` as one commit on a release tag
+# (projects/audiobookshelf/upstream/media-file-inodes.patch in the OS).
+# Before first use (proposal 061, step 5): pin every `uses:` below to a full
+# commit SHA with pin-actions.ps1, enable Actions in the fork (scheduled
+# workflows are off by default in a fork), and make the package public after
+# the first run.
+
+name: Build patched release
+
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency: build-patched
+
+jobs:
+  # GitHub switches off scheduled workflows in a public repository after 60
+  # days without repository activity; releases alone do not count. Unverified
+  # that an empty commit is enough: see the report, "What is not settled".
+  # The only job that can write to the fork; it runs no third-party code.
+  keep-alive:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Keep the schedule alive
+        run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt $(( 45 * 86400 )) ]; then
+            git config user.name "relink build"
+            git config user.email "relink-build@users.noreply.github.com"
+            git commit --allow-empty -m "keep-alive for the daily build"
+            git push
+          fi
+
+  # Runs upstream's dependencies and tests, so it can publish an image but
+  # cannot change the fork.
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Find the latest upstream release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/advplyr/audiobookshelf/releases/latest --jq .tag_name)
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/audiobookshelf"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          # Signed in, so a private package is visible too. Any other failure
+          # (network, rate limit) is read as "not built" and rebuilds once.
+          if docker buildx imagetools inspect "$image:$tag-relink" > /dev/null 2>&1; then
+            echo "Already built $tag-relink"
+            echo "SKIP=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Put the fix on top of the release
+        if: env.SKIP != '1'
+        run: |
+          git remote add upstream https://github.com/advplyr/audiobookshelf.git
+          git fetch --tags upstream
+          git config user.name "relink build"
+          git config user.email "relink-build@users.noreply.github.com"
+          git checkout --detach "$TAG"
+          git cherry-pick origin/relink-fix
+
+      - name: Run upstream's unit tests
+        if: env.SKIP != '1'
+        run: |
+          npm ci
+          npm test
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+        if: env.SKIP != '1'
+
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        id: push
+        if: env.SKIP != '1'
+        with:
+          context: .
+          platforms: linux/amd64
+          provenance: false   # one manifest per build, so the logged digest is the only package version
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ env.TAG }}-relink
+            ${{ env.IMAGE }}:latest
+
+      - name: Log the pushed digest
+        if: env.SKIP != '1'
+        run: echo "Pushed $IMAGE:$TAG-relink and :latest, digest ${{ steps.push.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
